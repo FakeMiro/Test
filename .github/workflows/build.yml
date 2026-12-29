@@ -1,0 +1,195 @@
+name: Turnip test APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/test/turnip app/src/main/cpp
+
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'test.turnip'
+            compileSdk 34
+            ndkVersion '27.2.12479018'
+            defaultConfig {
+              applicationId 'test.turnip'
+              minSdk 28
+              targetSdk 34
+              versionCode 1
+              versionName '1'
+              ndk { abiFilters 'arm64-v8a' }
+              externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared' } }
+            }
+            externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
+            packaging { jniLibs { useLegacyPackaging true } }
+          }
+          X
+
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Turnip Test" android:extractNativeLibs="true">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+
+          cat > app/src/main/cpp/CMakeLists.txt <<'X'
+          cmake_minimum_required(VERSION 3.22)
+          project(vktest C CXX)
+          add_subdirectory(adrenotools)
+          add_library(vktest SHARED vktest.cpp)
+          target_link_libraries(vktest adrenotools)
+          X
+
+          cat > app/src/main/cpp/vktest.cpp <<'X'
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <string>
+          #define VK_NO_PROTOTYPES
+          #include <vulkan/vulkan.h>
+          #include <adrenotools/driver.h>
+
+          static std::string probe(void *lib) {
+              auto gipa = (PFN_vkGetInstanceProcAddr) dlsym(lib, "vkGetInstanceProcAddr");
+              if (!gipa) return "No vkGetInstanceProcAddr";
+              auto create = (PFN_vkCreateInstance) gipa(nullptr, "vkCreateInstance");
+              VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+              app.apiVersion = VK_API_VERSION_1_2;
+              VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+              info.pApplicationInfo = &app;
+              VkInstance inst;
+              VkResult r = create(&info, nullptr, &inst);
+              if (r != VK_SUCCESS) return "vkCreateInstance failed: " + std::to_string(r);
+              auto list = (PFN_vkEnumeratePhysicalDevices) gipa(inst, "vkEnumeratePhysicalDevices");
+              auto props = (PFN_vkGetPhysicalDeviceProperties2) gipa(inst, "vkGetPhysicalDeviceProperties2");
+              auto destroy = (PFN_vkDestroyInstance) gipa(inst, "vkDestroyInstance");
+              uint32_t n = 1;
+              VkPhysicalDevice dev;
+              list(inst, &n, &dev);
+              std::string out = "No GPU found";
+              if (n) {
+                  VkPhysicalDeviceDriverProperties d{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+                  VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &d};
+                  props(dev, &p);
+                  out = std::string("GPU: ") + p.properties.deviceName
+                      + "\nDriver: " + d.driverName + "\nInfo: " + d.driverInfo;
+              }
+              destroy(inst, nullptr);
+              return out;
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_test_turnip_Main_run(JNIEnv *env, jclass, jstring hooks, jstring dir, jstring name) {
+              void *lib;
+              if (name) {
+                  const char *h = env->GetStringUTFChars(hooks, nullptr);
+                  const char *d = env->GetStringUTFChars(dir, nullptr);
+                  const char *n = env->GetStringUTFChars(name, nullptr);
+                  lib = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
+                                                   nullptr, h, d, n, nullptr, nullptr);
+              } else {
+                  lib = dlopen("libvulkan.so", RTLD_NOW);
+              }
+              std::string out = lib ? probe(lib) : "Could not load the driver";
+              return env->NewStringUTF(out.c_str());
+          }
+          X
+
+          cat > app/src/main/java/test/turnip/Main.java <<'X'
+          package test.turnip;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.widget.*;
+          import org.json.JSONObject;
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.zip.*;
+
+          public class Main extends Activity {
+              static { System.loadLibrary("vktest"); }
+              static native String run(String hooks, String dir, String name);
+              private TextView text;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setPadding(48, 160, 48, 48);
+                  Button system = new Button(this);
+                  system.setText("Test system driver");
+                  system.setOnClickListener(v -> text.setText(run(null, null, null)));
+                  Button custom = new Button(this);
+                  custom.setText("Pick driver zip and test");
+                  custom.setOnClickListener(v -> startActivityForResult(
+                      new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                          .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1));
+                  text = new TextView(this);
+                  text.setTextSize(18);
+                  text.setTextIsSelectable(true);
+                  l.addView(system);
+                  l.addView(custom);
+                  l.addView(text);
+                  setContentView(l);
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK || data == null) return;
+                  try {
+                      text.setText(load(data.getData()));
+                  } catch (Exception e) {
+                      text.setText("Error: " + e);
+                  }
+              }
+
+              private String load(Uri uri) throws Exception {
+                  File dir = new File(getFilesDir(), "driver-" + System.currentTimeMillis());
+                  dir.mkdirs();
+                  try (ZipInputStream zip = new ZipInputStream(getContentResolver().openInputStream(uri))) {
+                      ZipEntry e;
+                      while ((e = zip.getNextEntry()) != null) {
+                          if (e.isDirectory()) continue;
+                          Files.copy(zip, new File(dir, new File(e.getName()).getName()).toPath(),
+                                     StandardCopyOption.REPLACE_EXISTING);
+                      }
+                  }
+                  File meta = new File(dir, "meta.json");
+                  if (!meta.exists()) return "This zip has no meta.json";
+                  String name = new JSONObject(new String(Files.readAllBytes(meta.toPath()), "UTF-8"))
+                      .getString("libraryName");
+                  return run(getApplicationInfo().nativeLibraryDir, dir.getPath() + "/", name);
+              }
+          }
+          X
+
+          git clone https://github.com/bylaws/libadrenotools app/src/main/cpp/adrenotools
+          git -C app/src/main/cpp/adrenotools checkout 8fae8ce254dfc1344527e05301e43f37dea2df80
+          git -C app/src/main/cpp/adrenotools submodule update --init --recursive
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turnip-test
+          path: app/build/outputs/apk/debug/app-debug.apk
