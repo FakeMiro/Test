@@ -1,0 +1,91 @@
+name: Turnip add-on
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source
+        run: |
+          cat > CMakeLists.txt <<'X'
+          cmake_minimum_required(VERSION 3.22)
+          project(zsvkdr C CXX)
+          add_subdirectory(adrenotools)
+          add_library(zsvkdr SHARED shim.cpp)
+          target_link_libraries(zsvkdr adrenotools log dl)
+          X
+
+          cat > shim.cpp <<'X'
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <unistd.h>
+          #include <android/log.h>
+          #include <string>
+          #include <thread>
+          #include <adrenotools/driver.h>
+
+          // Show a pop-up so the result is visible without a computer.
+          static void toast(std::string msg) {
+              std::thread([msg] {
+                  void *h = dlopen("libnativehelper.so", RTLD_NOW);
+                  if (!h) return;
+                  auto get = (jint (*)(JavaVM **, jsize, jsize *)) dlsym(h, "JNI_GetCreatedJavaVMs");
+                  JavaVM *vm = nullptr;
+                  jsize n = 0;
+                  JNIEnv *env = nullptr;
+                  if (!get || get(&vm, 1, &n) != JNI_OK || !n) return;
+                  if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+                  jclass looper = env->FindClass("android/os/Looper");
+                  env->CallStaticVoidMethod(looper, env->GetStaticMethodID(looper, "prepare", "()V"));
+                  jclass at = env->FindClass("android/app/ActivityThread");
+                  jobject app = env->CallStaticObjectMethod(at, env->GetStaticMethodID(
+                      at, "currentApplication", "()Landroid/app/Application;"));
+                  jclass tc = env->FindClass("android/widget/Toast");
+                  jobject t = env->CallStaticObjectMethod(tc, env->GetStaticMethodID(tc, "makeText",
+                      "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"),
+                      app, env->NewStringUTF(msg.c_str()), 1);
+                  env->CallVoidMethod(t, env->GetMethodID(tc, "show", "()V"));
+                  env->CallStaticVoidMethod(looper, env->GetStaticMethodID(looper, "loop", "()V"));
+              }).detach();
+          }
+
+          static void *load() {
+              Dl_info self{};
+              dladdr((void *) &load, &self);
+              std::string dir = self.dli_fname ? self.dli_fname : "";
+              dir = dir.substr(0, dir.find_last_of('/') + 1);
+              void *lib = nullptr;
+              if (!dir.empty() && access((dir + "libzsturnip.so").c_str(), R_OK) == 0)
+                  lib = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
+                      dir.c_str(), dir.c_str(), "libzsturnip.so", nullptr, nullptr);
+              const char *msg = lib ? "Turnip add-on: custom driver loader opened"
+                                    : "Turnip add-on FAILED, using system driver";
+              __android_log_print(ANDROID_LOG_INFO, "zsvkdr", "%s", msg);
+              toast(msg);
+              return lib ? lib : dlopen("libvulkan.so", RTLD_NOW);
+          }
+
+          extern "C" __attribute__((visibility("default")))
+          void *vkGetInstanceProcAddr(void *instance, const char *name) {
+              static void *lib = load();
+              static auto next = lib ? (void *(*)(void *, const char *)) dlsym(lib, "vkGetInstanceProcAddr")
+                                     : nullptr;
+              return next ? next(instance, name) : nullptr;
+          }
+          X
+
+          git clone https://github.com/bylaws/libadrenotools adrenotools
+          git -C adrenotools checkout 8fae8ce254dfc1344527e05301e43f37dea2df80
+          git -C adrenotools submodule update --init --recursive
+      - name: Build
+        run: |
+          cmake -S . -B out -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build out -j4
+          mkdir libs
+          find out -name '*.so' -exec cp {} libs/ \;
+          ls -l libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: addon
+          path: libs/
